@@ -558,6 +558,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             let serialize = types.serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
             quote! {
                 /// One row of the statement's result.
+                #[allow(clippy::derive_partial_eq_without_eq, reason = "generated rows may contain floating-point columns")]
                 #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
                 #serialize
                 pub struct Row { #(#fields,)* }
