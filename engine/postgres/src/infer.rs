@@ -97,7 +97,7 @@ pub const FUNCTIONS: &[&str] = &["count", "sum", "avg", "min", "max", "json_agg"
 /// against the routines that the PostgreSQL 18 sources let return NULL for non-null input
 /// (typedpg derives that list from them, `builtin_nullability.rs`).
 pub const POSTGRES_TOTAL: &[&str] = &[
-    "initcap", "casefold", "length", "char_length", "character_length", "octet_length", "btrim", "ltrim", "rtrim", "md5",
+    "initcap", "casefold", "length", "char_length", "character_length", "octet_length", "btrim", "ltrim", "rtrim", "md5", "hashtext", "hashtextextended",
     "reverse", "repeat", "replace", "left", "right", "lpad", "rpad", "translate", "ascii", "chr", "split_part", "strpos", "starts_with",
     "regexp_replace", "quote_ident", "quote_literal", "encode", "decode", "to_hex", "to_timestamp", "to_date", "uuidv7",
     "abs", "round", "floor", "ceil", "ceiling", "trunc", "sign", "sqrt", "cbrt", "exp", "ln", "log", "power", "mod",
@@ -237,6 +237,16 @@ fn never_null_type(name: &str) -> Option<u32> {
         _ => return None,
     })
 }
+/// The result type where a surrounding call needs it to resolve its overload.
+fn total_type(name: &str) -> Ty {
+    match name {
+        "hashtext" => Ty::Is(oid::INT4),
+        "hashtextextended" => Ty::Is(oid::INT8),
+        n if POSTGRES_JSONB.contains(&n) => Ty::Is(oid::JSONB),
+        _ => Ty::Unknown,
+    }
+}
+
 /// The type an SQL value function returns: `current_timestamp` and the rest, each of one type.
 fn sql_value_type(op: i32) -> Option<u32> {
     use protobuf::SqlValueFunctionOp as Op;
@@ -266,7 +276,7 @@ pub const POSTGRES_STRICT_OPERATORS: &[&str] = &[
 /// an empty range is NULL too, and that only removes more rows.
 pub const POSTGRES_STRICT: &[&str] = &[
     "lower", "upper", "initcap", "casefold", "length", "char_length", "character_length", "octet_length", "bit_length", "btrim", "ltrim", "rtrim",
-    "md5", "reverse", "repeat", "replace", "left", "right", "lpad", "rpad", "translate", "ascii", "chr", "split_part", "strpos", "position",
+    "md5", "hashtext", "hashtextextended", "reverse", "repeat", "replace", "left", "right", "lpad", "rpad", "translate", "ascii", "chr", "split_part", "strpos", "position",
     "starts_with", "substr", "substring", "regexp_replace", "quote_ident", "to_hex", "to_char", "to_date", "to_timestamp",
     "abs", "round", "floor", "ceil", "ceiling", "trunc", "sign", "sqrt", "cbrt", "exp", "ln", "log", "power", "mod",
     "date_trunc", "date_bin", "date_part", "extract", "age",
@@ -3297,6 +3307,8 @@ impl Reader<'_> {
                             };
                             Expr::Every(operands, ty)
                         }
+                        // Postgres gives ARRAY[] its type directly. No value goes through a user cast.
+                        Dialect::Postgres if bounds && matches!(arg.node, Some(NodeEnum::AArrayExpr(ref a)) if a.elements.is_empty()) => operand,
                         Dialect::Postgres | Dialect::Sqlite | Dialect::Mysql | Dialect::Sqlserver | Dialect::Clickhouse => Expr::Unknown,
                     },
                     Coercion::Value { .. } => match self.dialect {
@@ -3722,7 +3734,7 @@ impl Reader<'_> {
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
             (Dialect::Postgres, n, _) if POSTGRES_TOTAL.contains(&n) && self.trust.builtin(n) => {
-                let ty = if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown };
+                let ty = total_type(n);
                 let values = Expr::Every(self.args(f, projection), ty);
                 // `array_cat`'s arrays are of `anycompatiblearray`, converted to their common type.
                 if n == "array_cat" {
@@ -3841,7 +3853,7 @@ impl Reader<'_> {
             (n, 1..) if POSTGRES_FIRST_ARG.contains(&n) => (Claim::Every(Some(1), Ty::Is(oid::TEXT)), None),
             (n, 1..) if POSTGRES_TOTAL_FOR.iter().any(|(name, _)| *name == n) => (Claim::Every(None, Ty::Unknown), POSTGRES_TOTAL_FOR.iter().find(|(name, _)| *name == n).map(|(_, t)| (0, *t))),
             ("array_append" | "array_prepend", 2) => (Claim::Every(None, Ty::Appends), None),
-            (n, _) if POSTGRES_TOTAL.contains(&n) => (Claim::Every(None, if POSTGRES_JSONB.contains(&n) { Ty::Is(oid::JSONB) } else { Ty::Unknown }), None),
+            (n, _) if POSTGRES_TOTAL.contains(&n) => (Claim::Every(None, total_type(n)), None),
             (n, arity) if constructed(n, arity).is_some() => match constructed(n, arity) {
                 Some((oid, true)) => (Claim::NonNull(Some(oid)), None),
                 Some((oid, false)) => (Claim::Every(None, Ty::Is(oid)), None),
@@ -7206,6 +7218,25 @@ mod tests {
         assert_eq!(first(&lite("SELECT sum(n) FROM t")), Fact { non_null: false, type_oid: None });
         assert_eq!(first(&lite("SELECT count(*) AS total FROM todos WHERE owner_id = ?1")), Fact { non_null: true, type_oid: Some(oid::INT8) });
         assert_eq!(first(&lite("SELECT ifnull(NULL, 'x')")), Fact { non_null: true, type_oid: None });
+    }
+
+    #[test]
+    fn a_text_hash_is_non_null_when_its_arguments_are() {
+        assert_eq!(first(&pg("SELECT hashtext('key')")), Fact { non_null: true, type_oid: Some(oid::INT4) });
+        assert_eq!(first(&pg("SELECT hashtextextended('key', 0)")), Fact { non_null: true, type_oid: Some(oid::INT8) });
+        assert!(first(&pg("SELECT pg_try_advisory_xact_lock(hashtextextended('key', 0))")).non_null);
+        assert!(!first(&pg("SELECT hashtext(NULL)")).non_null);
+        assert!(!first(&pg("SELECT hashtextextended('key', NULL)")).non_null);
+    }
+
+    #[test]
+    fn an_empty_array_constructor_needs_no_element_cast() {
+        let trust = Trust { cast_targets: Some(HashSet::new()), ..Trust::default() };
+        let non_null = |sql| first(&plan(sql, Dialect::Postgres, &trust)).non_null;
+        assert!(non_null("SELECT ARRAY[]::text[]"));
+        assert!(non_null("SELECT coalesce(NULL::text[], ARRAY[]::text[])"));
+        assert!(!non_null("SELECT NULL::text[]"));
+        assert!(!non_null("SELECT '{}'::text[]"));
     }
 
     #[test]
