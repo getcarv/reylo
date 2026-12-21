@@ -387,6 +387,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     if let Some(p) = params_partial {
         check_names(p, params.iter().map(|p| p.name.as_str()), "parameter", "a parameter of the statement")?;
     }
+    let mut array_fields = Vec::new();
     let mut param_fields = Vec::new();
     let mut vector_binds = false;
     let mut halfvec_binds = false;
@@ -460,18 +461,30 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             }
             None => {
                 borrows |= borrowed;
-                // A one-shot query can give sqlx the whole value, including an array or JSON.
-                // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
-                // a reference to the field without borrowing it for the life of a stream.
-                let encode = match shape.innermost().1 {
-                    types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
-                        Some(2..) if options.sqlx_0_8 => shape.encode(this),
-                        Some(2..) => this,
-                        _ => quote!(self.#field),
-                    },
-                    _ => shape.encode(this),
-                };
-                (shape.ty(), encode)
+                match &shape {
+                    // SQLx 0.9 encodes the slice during bind. Keep owned inputs alive until
+                    // then, including when the query is stored or a placeholder repeats.
+                    types::Shape::Vec(item) if expression && !options.sqlx_0_8 && matches!(dialect, Dialect::Postgres) && matches!(item.innermost().1, types::Leaf::Plain) => {
+                        borrows = true;
+                        array_fields.push(field.clone());
+                        let ty = item.ty();
+                        (quote!(::std::borrow::Cow<'a, [#ty]>), quote!(self.#field.as_ref()))
+                    }
+                    _ => {
+                        // A one-shot query can give sqlx the whole value, including an array or JSON.
+                        // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
+                        // a reference to the field without borrowing it for the life of a stream.
+                        let encode = match shape.innermost().1 {
+                            types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
+                                Some(2..) if options.sqlx_0_8 => shape.encode(this),
+                                Some(2..) => this,
+                                _ => quote!(self.#field),
+                            },
+                            _ => shape.encode(this),
+                        };
+                        (shape.ty(), encode)
+                    }
+                }
             }
         };
         let (attrs, vis) = match own {
@@ -584,6 +597,23 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
+    let fetch = (expression && !columns.is_empty()).then(|| quote! {
+        #[allow(dead_code)]
+        pub async fn fetch_one<'e, E>(self, db: E) -> ::reylo::sqlx::Result<Row>
+        where E: ::reylo::sqlx::Executor<'e, Database = #db> {
+            __reylo_decode(&#query.fetch_one(db).await?)
+        }
+        #[allow(dead_code)]
+        pub async fn fetch_optional<'e, E>(self, db: E) -> ::reylo::sqlx::Result<::core::option::Option<Row>>
+        where E: ::reylo::sqlx::Executor<'e, Database = #db> {
+            #query.fetch_optional(db).await?.as_ref().map(__reylo_decode).transpose()
+        }
+        #[allow(dead_code)]
+        pub async fn fetch_all<'e, E>(self, db: E) -> ::reylo::sqlx::Result<::std::vec::Vec<Row>>
+        where E: ::reylo::sqlx::Executor<'e, Database = #db> {
+            #query.fetch_all(db).await?.iter().map(__reylo_decode).collect()
+        }
+    });
     let query_alias = (!matches!(target, Target::Named(..))).then(|| quote! {
         /// The query, built from its parameters and run with `run`: another name for `Params`,
         /// so that `get_user::Query { id: 2 }.run(&pool)` reads as the query it runs.
@@ -613,6 +643,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 #run
             }
             #stream
+            #fetch
         }
     };
     let mut tokens = finished.named(tokens);
@@ -622,6 +653,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     };
     if let Target::Expression(args, inputs) | Target::Scalar(args, inputs) | Target::Named(args, inputs, _) = target {
         let (fields, values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
+        let values: Vec<_> = fields.iter().zip(values).map(|(field, value)| {
+            if array_fields.contains(field) { quote!(::std::borrow::Cow::from(#value)) } else { value }
+        }).collect();
         let vars: Vec<_> = (0..fields.len()).map(|i| format_ident!("__arg{}", i)).collect();
         // Evaluate the arguments outside the block. Its module can't shadow a caller's
         // path, and a temporary borrowed by .run() lives to the end of the statement.
@@ -1283,7 +1317,10 @@ mod tests {
         let call = |analysis: &serde_json::Value, args: Vec<syn::Expr>| super::expression(db, options, analysis, span, &args.into_iter().collect(), Default::default());
         let args = || vec![syn::parse_quote!(ids), syn::parse_quote!(doc)];
         let tokens = call(&analysis, args()).unwrap().to_string().replace(' ', "");
-        assert!(tokens.contains(".bind(self._1).bind(self._2)"), "{tokens}");
+        assert!(tokens.contains(".bind(self._1.as_ref()).bind(self._2)"), "{tokens}");
+        let legacy = super::Options { sqlx_0_8: true, ..options };
+        let legacy = super::expression(db, legacy, &analysis, span, &args().into_iter().collect(), Default::default()).unwrap().to_string().replace(' ', "");
+        assert!(legacy.contains(".bind(self._1).bind(self._2)"), "{legacy}");
         assert!(call(&analysis, vec![]).unwrap_err().to_string().contains("expected 2, got 0"));
         assert!(call(&analysis, vec![syn::parse_quote!(ids = list), syn::parse_quote!(doc)]).unwrap_err().to_string().contains("without a name"));
         analysis["params"][1]["name"] = "3".into();

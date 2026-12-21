@@ -26,6 +26,10 @@ pub async fn find(pool: &sqlx::PgPool, id: i32) -> sqlx::Result<Option<get_user:
 
 Both macros share the same compile-time analysis, offline cache (`reylo/.cache/`), and sqlx execution (pool, connection, or transaction).
 
+For inline queries returning columns, `.run()` checks the inferred row count. You can also choose SQLx fetch semantics with `query!`, `query_as!` and `query_scalar!`. Use `.fetch_one(executor)` for the first row or `RowNotFound`, `.fetch_optional(executor)` for the first row or `None`, and `.fetch_all(executor)` for all rows. The first two ignore additional rows. A nullable scalar fetched with `.fetch_optional()` distinguishes a missing row from a row containing SQL NULL (`Some(None)`).
+
+With PostgreSQL and SQLx 0.9, inline queries accept either `Vec<T>` or `&[T]` for non-null array parameters with plain elements. Borrowed slices bind without cloning the vector.
+
 The module holds:
 
 - `Query`, the statement's parameters, one field per `:name`, a text parameter a `&str`. Its `.run(executor)` returns what the statement's cardinality says: `Row` for exactly one row, `Option<Row>` for at most one, `Vec<Row>` for any number, and the number of rows changed for a write that returns none; a second row where the cardinality allows one is an error, `reylo::UnexpectedRow`, never a row dropped. A query of any number of rows also has `.stream(executor)`, its rows one at a time. A statement with no parameters has a unit `Query`: `list_users::Query.run(&pool)`. The struct is also named `Params`, the name compiler errors use.

@@ -7,6 +7,30 @@ use futures_util::TryStreamExt;
 use queries::*;
 use reylo::Enum;
 
+async fn explicit_fetch(pool: &sqlx::PgPool) -> sqlx::Result<()> {
+    struct Row {
+        n: i32,
+    }
+    for count in [0, 1, 3] {
+        let first = reylo::query_as!(Row, "select n from generate_series(1, $1::int) as n order by n", count).fetch_one(pool).await;
+        if count == 0 {
+            assert!(matches!(first, Err(sqlx::Error::RowNotFound)));
+        } else {
+            assert_eq!(first?.n, 1);
+        }
+        let nullable = reylo::query_scalar!("select null::int as n from generate_series(1, $1::int)", count).fetch_optional(pool).await?;
+        assert_eq!(nullable, (count > 0).then_some(None));
+
+        let values: Vec<i32> = (1..=count).collect();
+        let ids = values.as_slice();
+        let rows = reylo::query!("select n from generate_series(1, 5) as n where n = any(:ids::int[]) order by n").fetch_all(pool).await?;
+        assert_eq!(rows.into_iter().map(|row| row.n).collect::<Vec<_>>(), values);
+        let stored = reylo::query_scalar!("select cardinality($1::int[]) as n", values);
+        assert_eq!(stored.fetch_one(pool).await?, count);
+    }
+    Ok(())
+}
+
 async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
     assert_eq!(count, 2);
@@ -89,6 +113,7 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
     let pool = sqlx::PgPool::connect(&url).await?;
+    explicit_fetch(&pool).await?;
     inline(&pool).await?;
 
     let rows = names_and_titles::Query.run(&pool).await?;
