@@ -10,6 +10,11 @@ use reylo::Enum;
 async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
     assert_eq!(count, 2);
+    struct Row {
+        n: i64,
+    }
+    let row: Row = reylo::query_as!(Row, "select count(*) as n from users").run(pool).await?;
+    assert_eq!(row.n, count);
     let scalar: i64 = reylo::query_scalar!("select count(*) as n from users").run(pool).await?;
     assert_eq!(scalar, count);
     let ids: Vec<i32> = reylo::query_scalar!("select id from users order by id").run(pool).await?;

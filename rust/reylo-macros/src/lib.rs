@@ -1,5 +1,5 @@
 //! Procedural macros for `reylo`. Write one-shot queries inline with `reylo::query!("…", args)`.
-//! Both query macros share the same analysis, offline cache and result shapes.
+//! The query macros share the same analysis, offline cache and result shapes.
 //!
 //! The attribute `#[reylo::sql("… where id = :id")] pub mod get_user {}` analyzes the
 //! statement with Reylo's engine at compile time and fills the module with:
@@ -44,11 +44,18 @@ mod query;
 /// Use positional placeholders (`$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite)
 /// or named placeholders. Like `format!`, `:id` takes the local `id` or an explicit `id = user.id`.
 /// Arguments move into the query; text parameters take `&str`. Each expansion defines its own
-/// local row type. Use `#[reylo::sql]` for a named `Row` returned from a function.
+/// local row type. Use `query_as!` for a struct of your own.
 #[cfg(feature = "query")]
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    query::inline(input, false)
+    query::inline(input, query::Output::Row)
+}
+
+/// Decodes the statement's columns into the named struct, matching fields by name.
+#[cfg(feature = "query")]
+#[proc_macro]
+pub fn query_as(input: TokenStream) -> TokenStream {
+    query::inline(input, query::Output::Named)
 }
 
 /// Like `query!`, but the statement must return exactly one column. For a column of type
@@ -57,7 +64,7 @@ pub fn query(input: TokenStream) -> TokenStream {
 #[cfg(feature = "query")]
 #[proc_macro]
 pub fn query_scalar(input: TokenStream) -> TokenStream {
-    query::inline(input, true)
+    query::inline(input, query::Output::Scalar)
 }
 
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.

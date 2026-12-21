@@ -576,6 +576,10 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     AND (c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid OR c.typnamespace OPERATOR(pg_catalog.=) '11'::pg_catalog.oid) \
     AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast k WHERE k.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND k.casttarget OPERATOR(pg_catalog.=) c.oid AND k.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")))) \
     AND (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\")) \
+    UNION ALL SELECT 'text source', NULL, NULL, t.oid::pg_catalog.int8, NULL \
+    FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_cast c ON c.castsource OPERATOR(pg_catalog.=) t.oid AND c.casttarget OPERATOR(pg_catalog.=) '25'::pg_catalog.oid \
+    WHERE t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND ((t.typtype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\" AND c.oid IS NULL) \
+    OR (t.typtype OPERATOR(pg_catalog.=) 'b'::pg_catalog.\"char\" AND c.castmethod OPERATOR(pg_catalog.=) 'b'::pg_catalog.\"char\")) \
     UNION ALL SELECT 'cast from', t.typname::pg_catalog.text, \
     ARRAY(SELECT DISTINCT s.s::pg_catalog.int8 FROM pg_catalog.pg_cast c JOIN sources s ON s.b OPERATOR(pg_catalog.=) c.castsource \
     WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.casttarget OPERATOR(pg_catalog.=) t.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\"), t.oid::pg_catalog.int8, NULL \

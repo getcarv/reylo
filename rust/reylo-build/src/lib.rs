@@ -209,6 +209,12 @@ impl Features {
         Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
     }
 
+    /// An inline statement decoded into a struct in the caller's scope.
+    pub fn named_expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream, row: syn::Path) -> syn::Result<TokenStream> {
+        let overrides = Overrides { row: Some(RowOverride::Whole), ..Overrides::default() };
+        Ok(generate_items(dialect, self, analysis, span, &overrides, Target::Named(args, inputs, &row))?.tokens)
+    }
+
     /// An inline statement whose single column is decoded directly.
     pub fn scalar_expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
         Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Scalar(args, inputs))?.tokens)
@@ -222,6 +228,7 @@ enum Target<'a> {
     Shared,
     Expression(&'a Arguments, TokenStream),
     Scalar(&'a Arguments, TokenStream),
+    Named(&'a Arguments, TokenStream, &'a syn::Path),
 }
 
 /// The same items in a block of their own. Leave the arguments outside the module and
@@ -284,7 +291,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     }
     let positional = analysis["style"] == "positional";
     let scalar = matches!(target, Target::Scalar(..));
-    let expression = scalar || matches!(target, Target::Expression(..));
+    let expression = scalar || matches!(target, Target::Expression(..) | Target::Named(..));
     if positional && !expression {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
@@ -576,6 +583,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
+    let query_alias = (!matches!(target, Target::Named(..))).then(|| quote! {
+        /// The query, built from its parameters and run with `run`: another name for `Params`,
+        /// so that `get_user::Query { id: 2 }.run(&pool)` reads as the query it runs.
+        pub use Params as Query;
+    });
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
@@ -588,9 +600,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         pub const SQL: &str = #text;
         #doc
         #params_decl
-        /// The query, built from its parameters and run with `run`: another name for `Params`,
-        /// so that `get_user::Query { id: 2 }.run(&pool)` reads as the query it runs.
-        pub use Params as Query;
+        #query_alias
         #row
         #decode
         impl #lifetime Params #lifetime {
@@ -605,15 +615,33 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let mut tokens = finished.named(tokens);
-    if let Target::Expression(args, inputs) | Target::Scalar(args, inputs) = target {
+    let named = match &target {
+        Target::Named(_, _, row) => Some(*row),
+        _ => None,
+    };
+    if let Target::Expression(args, inputs) | Target::Scalar(args, inputs) | Target::Named(args, inputs, _) = target {
         let (fields, values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
         let vars: Vec<_> = (0..fields.len()).map(|i| format_ident!("__arg{}", i)).collect();
         // Evaluate the arguments outside the block. Its module can't shadow a caller's
         // path, and a temporary borrowed by .run() lives to the end of the statement.
-        tokens = quote!(({
-            mod __reylo_sql { #inputs #tokens }
-            |#(#vars),*| __reylo_sql::Params { #(#fields: #vars,)* }
-        })(#(#values),*));
+        tokens = if let Some(path) = named {
+            // A nested module cannot name a function-local struct. Resolve the caller's
+            // path outside the scope of the generated Row and Params names.
+            quote!(({
+                type __ReyloOutput = #path;
+                {
+                    type Row = __ReyloOutput;
+                    #inputs
+                    #tokens
+                    |#(#vars),*| Params { #(#fields: #vars,)* }
+                }
+            })(#(#values),*))
+        } else {
+            quote!(({
+                mod __reylo_sql { #inputs #tokens }
+                |#(#vars),*| __reylo_sql::Params { #(#fields: #vars,)* }
+            })(#(#values),*))
+        };
     }
     Ok(Generated { tokens, shared: finished.shared })
 }
@@ -1202,6 +1230,22 @@ mod tests {
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
         assert_eq!(field_ident("gen", Span::call_site()).unwrap().to_string(), "r#gen");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+    }
+
+    #[test]
+    fn a_named_row_requires_columns_and_accepts_a_struct_path() {
+        let call = |columns: Vec<serde_json::Value>| {
+            let analysis = serde_json::json!({
+                "columns": columns, "params": [], "cardinality": "many",
+                "rewritten": {"sql": "select id from users", "order": []}
+            });
+            super::Features::from(super::Options::default()).named_expression(
+                super::Dialect::Postgres, &analysis, Span::call_site(), &Default::default(), Default::default(), syn::parse_quote!(crate::model::User),
+            )
+        };
+        assert!(call(vec![]).is_err());
+        let id = serde_json::json!({"name": "id", "type": {"kind": "integer", "bits": 32, "label": "int4"}});
+        syn::parse2::<syn::Expr>(call(vec![id]).unwrap()).unwrap();
     }
 
     #[test]

@@ -123,6 +123,8 @@ pub struct Overloads {
     /// Per built-in type name a user's cast function targets, the type's oid and the built-in
     /// types a cast to it from may call such a function.
     casts: HashMap<String, (u32, HashSet<u32>)>,
+    // Enum output without an explicit cast, or a binary relabel to pg_catalog.text.
+    text_sources: HashSet<u32>,
     /// Per type of a user's that a unique index's key has, whether the `=` an untyped value
     /// beside it resolves to is the btree equality of every such key's operator family.
     keys: HashMap<u32, bool>,
@@ -186,6 +188,7 @@ impl Overloads {
                     out.builtin.entry((kind, name.to_string())).or_default().push(Builtin { args, defaults: b.unwrap_or(0) as usize, result });
                 }
                 _ => match tag {
+                    "text source" => out.text_sources.extend(a),
                     "cast from" => {
                         if let (Some(name), Some(target), Some(sources)) = (name, a, oids(row.get(2))) {
                             out.casts.insert(name.to_string(), (target, sources.into_iter().collect()));
@@ -272,7 +275,7 @@ impl Overloads {
             let (target, sources) = self.casts.get(name)?;
             return match operands {
                 [Operand::Unknown] => Some(Some(*target)),
-                [Operand::Is(t)] if *t < FIRST_USER_OID && !RECORD_TYPES.contains(t) && !sources.contains(t) => Some(Some(*target)),
+                [Operand::Is(t)] if !sources.contains(t) && ((*t < FIRST_USER_OID && !RECORD_TYPES.contains(t)) || (*target == crate::pgtypes::oid::TEXT && self.text_sources.contains(t))) => Some(Some(*target)),
                 _ => None,
             };
         }
@@ -725,6 +728,20 @@ mod tests {
         assert_eq!(c.resolve(Kind::Function, "replace", &[Operand::Is(GEOMETRY), Operand::Unknown, Operand::Unknown]), None);
         assert_eq!(c.resolve(Kind::Function, "replace", &[Operand::Opaque, Operand::Unknown, Operand::Unknown]), None);
         assert_eq!(c.resolve(Kind::Function, "replace", &[Operand::Is(oid::TEXT), Operand::Unknown, Operand::Unknown]), Some(None));
+    }
+
+    #[test]
+    fn only_catalog_verified_text_sources_preserve_nullability() {
+        let (c, _) = catalog(vec![
+            vec![json!("text source"), Value::Null, Value::Null, json!(20001), Value::Null],
+            vec![json!("text source"), Value::Null, Value::Null, json!(20002), Value::Null],
+            vec![json!("cast from"), json!("text"), json!([20002]), json!(oid::TEXT), Value::Null],
+            vec![json!("cast from"), json!("int8"), json!([]), json!(oid::INT8), Value::Null],
+        ]);
+        assert_eq!(c.resolve(Kind::Cast, "text", &[Operand::Is(20001)]), Some(Some(oid::TEXT)));
+        assert_eq!(c.resolve(Kind::Cast, "text", &[Operand::Is(20002)]), None);
+        assert_eq!(c.resolve(Kind::Cast, "text", &[Operand::Is(20003)]), None);
+        assert_eq!(c.resolve(Kind::Cast, "int8", &[Operand::Is(20001)]), None);
     }
 
     #[test]
