@@ -15,6 +15,8 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
+For one result column, `reylo::query_scalar!("select count(*) from users").run(&pool).await?` returns the value directly. For a nullable column and an optional row, `Some(None)` means SQL NULL and `None` means no row.
+
 Reylo reads your SQL alongside your database catalog at compile time. Each query runs on your existing sqlx pool, connection, or transaction:
 
 - **Nested JSON structs:** `json_build_object`, `json_agg`, and JSON Schema `CHECK` constraints become typed Rust structs instead of `serde_json::Value`.
@@ -42,7 +44,7 @@ Enable optional features for the databases and types your queries use:
 | Decimals | `rust_decimal`, `bigdecimal` |
 | Network and bits | `ipnetwork`, `ipnet`, `mac_address`, `bit-vec` |
 | Vectors | `pgvector` |
-| Macros | `macros` (default): `query!`, `#[sql]`, and `#[reflect]` |
+| Macros | `macros` (default): `query!`, `query_scalar!`, `#[sql]`, and `#[reflect]` |
 | Migrations | `migrate` (default) |
 
 When multiple date features are enabled, `jiff` takes precedence over `chrono`, then `time`. To name types like `jiff::Timestamp` directly in app code, add the dependency:

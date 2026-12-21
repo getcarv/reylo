@@ -10,6 +10,14 @@ use reylo::Enum;
 async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
     assert_eq!(count, 2);
+    let scalar: i64 = reylo::query_scalar!("select count(*) as n from users").run(pool).await?;
+    assert_eq!(scalar, count);
+    let ids: Vec<i32> = reylo::query_scalar!("select id from users order by id").run(pool).await?;
+    assert_eq!(ids.len() as i64, count);
+    for id in [1, -1] {
+        let value: Option<Option<i32>> = reylo::query_scalar!("select null::int as v from users where id = $1", id).run(pool).await?;
+        assert_eq!(value, (id == 1).then_some(None));
+    }
     let id = 1;
     let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;

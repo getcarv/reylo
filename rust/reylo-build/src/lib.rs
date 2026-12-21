@@ -208,6 +208,11 @@ impl Features {
     pub fn expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
         Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
     }
+
+    /// An inline statement whose single column is decoded directly.
+    pub fn scalar_expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Scalar(args, inputs))?.tokens)
+    }
 }
 
 type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
@@ -216,6 +221,7 @@ enum Target<'a> {
     Module,
     Shared,
     Expression(&'a Arguments, TokenStream),
+    Scalar(&'a Arguments, TokenStream),
 }
 
 /// The same items in a block of their own. Leave the arguments outside the module and
@@ -277,12 +283,16 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         return Err(syn::Error::new(span, messages.join("\n")));
     }
     let positional = analysis["style"] == "positional";
-    let expression = matches!(target, Target::Expression(..));
+    let scalar = matches!(target, Target::Scalar(..));
+    let expression = scalar || matches!(target, Target::Expression(..));
     if positional && !expression {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
     let read = |key: &str| syn::Error::new(span, format!("the analysis's {key} could not be read: build again where the database can be reached"));
     let columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
+    if scalar && columns.len() != 1 {
+        return Err(syn::Error::new(span, format!("query_scalar! requires exactly one result column, got {}", columns.len())));
+    }
     let params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
@@ -303,11 +313,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     if overrides.row.is_some() && columns.is_empty() {
         return Err(syn::Error::new(span, "the statement returns no rows, so its module has no `Row` for the crate's own to stand in for"));
     }
+    let mut scalar_row = None;
     let mut fields = Vec::new();
     let mut gets = Vec::new();
     let mut values = Vec::new();
     for (i, column) in columns.iter().enumerate() {
-        let field = field_ident(&column.name, span)?;
         let shape = types.column(&column.ty, column.nullable, &column.name)?;
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
@@ -325,6 +335,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             let ty = shape.ty();
             gets.push(quote!(let #local: #ty = #decoded;));
         }
+        if scalar {
+            scalar_row = Some((shape.ty(), local));
+            continue;
+        }
+        let field = field_ident(&column.name, span)?;
         let own = row_partial.and_then(|p| p.fields.iter().find(|f| f.name == column.name));
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
@@ -511,23 +526,28 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             ),
         }
     };
+    let result = match &scalar_row {
+        Some((_, local)) => quote!(#local),
+        None => quote!(Row { #(#values,)* }),
+    };
     let decode = (!columns.is_empty()).then(|| {
         quote! {
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                 #(#gets)*
-                ::core::result::Result::Ok(Row { #(#values,)* })
+                ::core::result::Result::Ok(#result)
             }
         }
     });
 
-    let row = match (&overrides.row, columns.is_empty()) {
-        (_, true) | (Some(RowOverride::Whole), _) => quote!(),
-        (Some(RowOverride::Partial(p)), false) => {
+    let row = match (&overrides.row, columns.is_empty(), scalar_row) {
+        (_, _, Some((ty, _))) => quote!(pub type Row = #ty;),
+        (_, true, _) | (Some(RowOverride::Whole), _, _) => quote!(),
+        (Some(RowOverride::Partial(p)), false, None) => {
             let (attrs, vis) = (&p.attrs, &p.vis);
             quote!(#(#attrs)* #vis struct Row { #(#fields,)* })
         }
-        (None, false) => {
+        (None, false, None) => {
             let serialize = types.serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
             quote! {
                 /// One row of the statement's result.
@@ -585,7 +605,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let mut tokens = finished.named(tokens);
-    if let Target::Expression(args, inputs) = target {
+    if let Target::Expression(args, inputs) | Target::Scalar(args, inputs) = target {
         let (fields, values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
         let vars: Vec<_> = (0..fields.len()).map(|i| format_ident!("__arg{}", i)).collect();
         // Evaluate the arguments outside the block. Its module can't shadow a caller's
@@ -1182,6 +1202,23 @@ mod tests {
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
         assert_eq!(field_ident("gen", Span::call_site()).unwrap().to_string(), "r#gen");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+    }
+
+    #[test]
+    fn a_scalar_requires_one_column_but_no_rust_field_name() {
+        let column = serde_json::json!({"name": "?column?", "type": {"kind": "integer", "bits": 32, "label": "int4"}});
+        let call = |columns: Vec<serde_json::Value>| {
+            let analysis = serde_json::json!({
+                "columns": columns, "params": [], "cardinality": "one",
+                "rewritten": {"sql": "select 1", "order": []}
+            });
+            super::Features::from(super::Options::default()).scalar_expression(
+                super::Dialect::Postgres, &analysis, Span::call_site(), &Default::default(), Default::default(),
+            )
+        };
+        assert!(call(vec![]).is_err());
+        assert!(call(vec![column.clone()]).is_ok());
+        assert!(call(vec![column.clone(), column]).is_err());
     }
 
     #[test]

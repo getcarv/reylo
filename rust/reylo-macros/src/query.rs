@@ -9,7 +9,7 @@ use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-pub(crate) fn inline(input: TokenStream) -> TokenStream {
+pub(crate) fn inline(input: TokenStream, scalar: bool) -> TokenStream {
     use syn::parse::{Parse, Parser};
     let parse = |input: syn::parse::ParseStream| {
         let sql: LitStr = input.parse()?;
@@ -18,7 +18,11 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        options().expression(dialect, &analysis, sql.span(), &args, query_inputs())
+        if scalar {
+            options().scalar_expression(dialect, &analysis, sql.span(), &args, query_inputs())
+        } else {
+            options().expression(dialect, &analysis, sql.span(), &args, query_inputs())
+        }
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();

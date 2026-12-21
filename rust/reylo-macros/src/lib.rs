@@ -48,7 +48,16 @@ mod query;
 #[cfg(feature = "query")]
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    query::inline(input)
+    query::inline(input, false)
+}
+
+/// Like `query!`, but the statement must return exactly one column. For a column of type
+/// `T`, `run` returns `T`, `Option<T>` or `Vec<T>` according to the row count. A nullable
+/// column makes `T` itself an `Option`, keeping a missing row distinct from SQL NULL.
+#[cfg(feature = "query")]
+#[proc_macro]
+pub fn query_scalar(input: TokenStream) -> TokenStream {
+    query::inline(input, true)
 }
 
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
