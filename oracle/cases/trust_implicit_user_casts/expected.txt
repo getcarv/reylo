@@ -13,6 +13,7 @@ pass_through.sql: one () -> { a: (public.boxed{ v: int4? })[]?, j: jsonb?, n: in
 repeat_column.sql: many () -> { v: text(¬NUL)? }
 replace_cast.sql: one () -> { v: text(¬NUL)? }
 replace_column.sql: many () -> { v: text(¬NUL)? }
+series.sql: many () -> { x: int4, y: int4, z: int4? }
 split_part_column.sql: many () -> { v: text(¬NUL)? }
 strpos_column.sql: many () -> { v: int4? }
 substr_column.sql: many () -> { v: text(¬NUL)? }

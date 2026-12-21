@@ -3483,7 +3483,9 @@ impl<'a> Engine<'a> {
                 ItemRead::Bare { items, column, tables, builtins } => {
                     let by_name = self.columns_by_name.borrow();
                     let lacking = |t: &String| by_name.get(t).is_some_and(|columns| columns.values().all(|(name, _)| *name != column));
-                    let resolved = tables.iter().all(lacking) && builtins.iter().all(|b| !trust.checked(b));
+                    // Implicit casts can change a value, but not the built-in's column names.
+                    // The probe above still checks the value when a cast may run.
+                    let resolved = tables.iter().all(lacking) && builtins.iter().all(|b| trust.builtin(b));
                     let mut named = items.iter().flat_map(|item| settled.get(item).into_iter().flatten().filter(|c| c.name == column).map(move |c| (*item, c)));
                     out[at] = match (resolved, named.next(), named.next()) {
                         (true, Some((item, found)), None) => Some(answer(item, found)),
